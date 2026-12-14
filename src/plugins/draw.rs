@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 /// ComfyUI 默认工作流（SD1.5 文生图）。
 /// 提示词位置写 `%PROMPT%`，尺寸用 `%WIDTH%` / `%HEIGHT%` 占位。
-const DEFAULT_WORKFLOW: &str = r#"{
+pub(super) const DEFAULT_WORKFLOW: &str = r#"{
   "3": {
     "class_type": "KSampler",
     "inputs": {
@@ -204,31 +204,229 @@ fn get_json(url: &str, timeout: u64) -> Result<Value, String> {
     serde_json::from_str(&t).map_err(|e| format!("解析响应失败: {e}"))
 }
 
-/// API 后端：OpenAI 兼容 images/generations。
-fn gen_by_api(
+/// 一次图片请求；response_format 允许省略，兼容只认 b64_json 或拒绝该字段的中转站。
+/// `references` 是本地参考图路径列表，按 data URI 放进 `image` 字段；
+/// 单张时是字符串，多张时是数组，方便景点图 + 角色立绘一起发。
+fn api_request(
     base: &str,
     key: &str,
     model: &str,
     size: &str,
     prompt: &str,
+    response_format: Option<&str>,
+    references: &[String],
+) -> Result<Value, String> {
+    let mut body = json!({
+        "model": model,
+        "prompt": prompt,
+        "n": 1,
+        "size": size
+    });
+    if let Some(format) = response_format {
+        body["response_format"] = json!(format);
+    }
+    if !references.is_empty() {
+        let mut images = Vec::with_capacity(references.len());
+        for path in references {
+            let bytes = std::fs::read(path).map_err(|e| format!("读取参考图失败：{e}"))?;
+            if bytes.is_empty() {
+                return Err("参考图是空文件".into());
+            }
+            if bytes.len() > 20 * 1024 * 1024 {
+                return Err("参考图超过 20MB，先压缩再试".into());
+            }
+            let mime = image_mime(path);
+            images.push(format!("data:{mime};base64,{}", b64_encode(&bytes)));
+        }
+        // Synthorai/OpenAI 兼容站：image 字段支持 base64、data URI，也支持数组。
+        body["image"] = if images.len() == 1 {
+            json!(images[0])
+        } else {
+            json!(images)
+        };
+    }
+    post_json(
+        &format!("{}/images/generations", trim_base(base)),
+        &[("Authorization", format!("Bearer {}", key.trim()))],
+        &body.to_string(),
+        120,
+    )
+}
+
+fn is_apiyi(base: &str) -> bool {
+    base.to_ascii_lowercase().contains("apiyi.com")
+}
+
+fn gemini_ratio(size: &str) -> &'static str {
+    match size.trim().to_ascii_lowercase().as_str() {
+        "1024x1536" | "768x1152" => "2:3",
+        "1536x1024" | "1152x768" => "3:2",
+        "768x1024" => "3:4",
+        "1024x768" => "4:3",
+        "1024x1792" | "720x1280" => "9:16",
+        "1792x1024" | "1280x720" => "16:9",
+        _ => "1:1",
+    }
+}
+
+fn gemini_size(size: &str) -> &'static str {
+    let s = size.trim().to_ascii_lowercase();
+    if s.contains("4096") || s.contains("4k") {
+        "4K"
+    } else if s.contains("2048") || s.contains("2k") {
+        "2K"
+    } else {
+        "1K"
+    }
+}
+
+/// API易的 Nano Banana 3 走 Gemini 原生 generateContent，不走 OpenAI 的 images/generations。
+fn gemini_generate(
+    base: &str,
+    key: &str,
+    model: &str,
+    size: &str,
+    prompt: &str,
+    references: &[String],
+) -> Result<String, String> {
+    let root = trim_base(base);
+    let root = root.strip_suffix("/v1beta").unwrap_or(&root);
+    let root = root.strip_suffix("/v1").unwrap_or(root);
+    let url = format!("{root}/v1beta/models/{model}:generateContent");
+
+    let mut parts = vec![json!({ "text": prompt })];
+    for (i, path) in references.iter().enumerate() {
+        let bytes = std::fs::read(path).map_err(|e| format!("读取参考图失败：{e}"))?;
+        if bytes.is_empty() {
+            return Err("参考图是空文件".into());
+        }
+        if bytes.len() > 20 * 1024 * 1024 {
+            return Err("参考图超过 20MB，先压缩再试".into());
+        }
+        let label = if references.len() >= 2 && i == 0 {
+            "scenery reference photo"
+        } else if references.len() >= 2 && i == 1 {
+            "character front-view reference image"
+        } else {
+            "reference image"
+        };
+        parts.push(json!({ "text": label }));
+        parts.push(json!({
+            "inlineData": {
+                "mimeType": image_mime(path),
+                "data": b64_encode(&bytes)
+            }
+        }));
+    }
+
+    let body = json!({
+        "contents": [{ "parts": parts }],
+        "generationConfig": {
+            "responseModalities": ["IMAGE"],
+            "imageConfig": {
+                "aspectRatio": gemini_ratio(size),
+                "imageSize": gemini_size(size)
+            }
+        }
+    });
+    let v = post_json(
+        &url,
+        &[("Authorization", format!("Bearer {}", key.trim()))],
+        &body.to_string(),
+        360,
+    )?;
+    let parts = v
+        .pointer("/candidates/0/content/parts")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            format!(
+                "Gemini 没返回内容：{}",
+                v.to_string().chars().take(240).collect::<String>()
+            )
+        })?;
+    for p in parts {
+        if let Some(data) = p.pointer("/inlineData/data").and_then(Value::as_str) {
+            return save_b64_image(&b64_decode(data)?);
+        }
+    }
+    Err(format!(
+        "Gemini 响应里没有图片：{}",
+        v.to_string().chars().take(240).collect::<String>()
+    ))
+}
+
+fn save_b64_image(bytes: &[u8]) -> Result<String, String> {
+    let dir = crate::util::app_dir().join("data").join("media");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建目录失败: {e}"))?;
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let path = dir.join(format!("draw-{ms}.png"));
+    std::fs::write(&path, bytes).map_err(|e| format!("写文件失败: {e}"))?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+fn image_mime(path: &str) -> &'static str {
+    let p = path.to_ascii_lowercase();
+    if p.ends_with(".png") {
+        "image/png"
+    } else if p.ends_with(".webp") {
+        "image/webp"
+    } else {
+        "image/jpeg"
+    }
+}
+
+/// 标准 base64 编码；参考图要作为 data URI 发给图生图接口。
+fn b64_encode(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = (chunk[0] as u32) << 16
+            | (chunk.get(1).copied().unwrap_or(0) as u32) << 8
+            | chunk.get(2).copied().unwrap_or(0) as u32;
+        out.push(T[((n >> 18) & 63) as usize] as char);
+        out.push(T[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            T[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            T[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// API 后端：OpenAI 兼容 images/generations。
+pub(super) fn gen_by_api(
+    base: &str,
+    key: &str,
+    model: &str,
+    size: &str,
+    prompt: &str,
+    references: &[String],
 ) -> Result<String, String> {
     if key.trim().is_empty() {
         return Err("还没填 API Key（插件设置里填）".into());
     }
-    let body = json!({
-        "model": model,
-        "prompt": prompt,
-        "n": 1,
-        "size": size,
-        "response_format": "url"
-    })
-    .to_string();
-    let v = post_json(
-        &format!("{}/images/generations", trim_base(base)),
-        &[("Authorization", format!("Bearer {}", key.trim()))],
-        &body,
-        120,
-    )?;
+    if is_apiyi(base) && model.to_ascii_lowercase().starts_with("gemini-") {
+        return gemini_generate(base, key, model, size, prompt, references);
+    }
+    // 多数 OpenAI 兼容站支持 url；Banana 这类只出 b64 的站会拒绝 url，
+    // 这时自动退回 b64_json，再不行就完全省略该字段。
+    let v = api_request(base, key, model, size, prompt, Some("url"), references).or_else(|e| {
+        if e.contains("url_not_supported") || e.contains("response_format") {
+            api_request(base, key, model, size, prompt, Some("b64_json"), references)
+                .or_else(|_| api_request(base, key, model, size, prompt, None, references))
+        } else {
+            Err(e)
+        }
+    })?;
     let item = v.pointer("/data/0").ok_or_else(|| {
         format!(
             "没有拿到图片：{}",
@@ -243,28 +441,31 @@ fn gen_by_api(
         return net::download_image(url, "draw", 60);
     }
     if let Some(b64) = item.get("b64_json").and_then(Value::as_str) {
-        let bytes = b64_decode(b64)?;
-        let dir = crate::util::app_dir().join("data").join("media");
-        std::fs::create_dir_all(&dir).map_err(|e| format!("创建目录失败: {e}"))?;
-        let ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        let path = dir.join(format!("draw-{ms}.png"));
-        std::fs::write(&path, &bytes).map_err(|e| format!("写文件失败: {e}"))?;
-        return Ok(path.to_string_lossy().into_owned());
+        return save_b64_image(&b64_decode(b64)?);
     }
     Err("接口既没返回 url 也没返回 b64_json".into())
 }
 
 /// ComfyUI 后端：提交工作流 → 轮询 history → 取图。
-fn gen_by_comfy(base: &str, workflow: &str, size: &str, prompt: &str) -> Result<String, String> {
+/// `reference` 用于工作流里的 `%IMAGE%` 占位；没有 LoadImage 的工作流可以不放这个占位。
+pub(super) fn gen_by_comfy(
+    base: &str,
+    workflow: &str,
+    size: &str,
+    prompt: &str,
+    reference: Option<&str>,
+) -> Result<String, String> {
     let base = trim_base(base);
     let (w, h) = size.split_once('x').unwrap_or(("1024", "1024"));
+    if workflow.contains("%IMAGE%") && reference.is_none() {
+        return Err("工作流用了 %IMAGE%，但这次没找到参考图".into());
+    }
+    let image = reference.unwrap_or("");
     let filled = workflow
         .replace("%PROMPT%", &esc(prompt))
         .replace("%WIDTH%", w)
-        .replace("%HEIGHT%", h);
+        .replace("%HEIGHT%", h)
+        .replace("%IMAGE%", &esc(image));
     let mut wf: Value = serde_json::from_str(&filled)
         .map_err(|e| format!("工作流不是合法 JSON：{e}（改完设置要点保存）"))?;
     // 每次换个种子，不然同提示词永远同一张
@@ -397,9 +598,9 @@ impl Plugin for AiDraw {
         let label = format!("生图·{backend}");
         let job = move || -> Result<Out, String> {
             let path = if backend == "ComfyUI" {
-                gen_by_comfy(&comfy, &wf, &size, &prompt)?
+                gen_by_comfy(&comfy, &wf, &size, &prompt, None)?
             } else {
-                gen_by_api(&base, &key, &model, &size, &prompt)?
+                gen_by_api(&base, &key, &model, &size, &prompt, &[])?
             };
             Ok(Out::image(path))
         };

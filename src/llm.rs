@@ -45,6 +45,28 @@ pub enum LlmEvent {
     },
 }
 
+/// 同步的一次性文本调用：给插件后台任务用（没有历史、没有配图、不经过 UI）。
+pub fn ask_simple(
+    base: &str,
+    key: &str,
+    model: &str,
+    system: &str,
+    user: &str,
+) -> Result<String, String> {
+    ask(&Request {
+        base: base.to_string(),
+        key: key.to_string(),
+        model: model.to_string(),
+        system: system.to_string(),
+        history: Vec::new(),
+        user: user.to_string(),
+        images: Vec::new(),
+        label: "明信片".into(),
+        mtype: "group",
+        id: 0,
+    })
+}
+
 /// 起一个线程发请求；结果送回 `tx` 并唤醒 UI。
 pub fn spawn(req: Request, tx: Sender<LlmEvent>, waker: Waker) {
     std::thread::spawn(move || {

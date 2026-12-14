@@ -16,17 +16,22 @@ mod memory;
 mod net;
 mod official_alert;
 mod official_bot;
+mod postcard;
 mod qq_idle;
 mod rss;
 mod social;
 mod sub;
+mod vacation;
 
 pub use builtin::*;
 pub use config::*;
 pub use decl::*;
+pub use memory::Memory;
 pub use official_alert::OfficialAlert;
+pub use postcard::Postcard;
 pub use qq_idle::QqIdleFallback;
 pub use social::*;
+pub use vacation::Vacation;
 
 use crate::util;
 use cpui::Ui;
@@ -95,6 +100,8 @@ pub enum Out {
         label: String,
         job: Box<dyn FnOnce() -> Result<Out, String> + Send>,
     },
+    /// 一组输出：后台任务完成后可以同时回群消息、发空间动作。
+    Batch(Vec<Out>),
 }
 
 impl Out {
@@ -186,6 +193,10 @@ pub trait Plugin {
     }
     fn enabled(&self) -> bool;
     fn set_enabled(&mut self, on: bool);
+    /// 第一次装 / 还没落盘时的默认开关。新插件可以默认关。
+    fn default_enabled(&self) -> bool {
+        true
+    }
     fn commands(&self) -> &'static [Cmd] {
         &[]
     }
@@ -194,6 +205,16 @@ pub trait Plugin {
     }
     fn on_message(&mut self, _ctx: &MsgCtx, _text: &str) -> Vec<Out> {
         vec![]
+    }
+    /// 命令拦截：返回 Some 就吞掉这条命令；空 vec 表示静默拦截。
+    /// 旅游假期用它把 `/旅游` 以外的命令全部挡下。
+    fn intercept_command(
+        &mut self,
+        _ctx: &MsgCtx,
+        _name: &str,
+        _args: &str,
+    ) -> Option<Vec<Out>> {
+        None
     }
     fn on_event(&mut self, _kind: &str, _detail: &str) -> Vec<Out> {
         vec![]
@@ -306,12 +327,16 @@ impl PluginHost {
     /// 只装内置插件和默认值，不碰磁盘（测试用）。
     pub fn bare() -> PluginHost {
         // 内置插件只保留这三个；其余模块代码还在，先不注册，等单独修稳再放回。
+        // 记忆插件（memory）已改成本地 JSON 存储 + 插件设置里可看可删，放回来了。
         let mut plugins: Vec<Box<dyn Plugin>> = vec![
             Box::new(KeywordReply::default()),
             Box::new(ProfileLike::default()),
             Box::new(QzonePost::default()),
             Box::new(OfficialAlert::default()),
             Box::new(QqIdleFallback::default()),
+            Box::new(Memory::default()),
+            Box::new(Postcard::default()),
+            Box::new(Vacation::default()),
         ];
         // 每个插件的配置先补齐默认值，后面 load 再用落盘值覆盖
         for p in &mut plugins {
@@ -500,6 +525,17 @@ impl PluginHost {
             p.cfg_mut().set_group(g);
         }
         if let Some((name, args)) = parse_command(text) {
+            // 先让插件有机会拦命令（假期模式会把 /旅游 以外的命令全部挡下）
+            for i in 0..self.plugins.len() {
+                let enabled = self.plugins[i].enabled();
+                let pid = self.plugins[i].id();
+                if !enabled || !self.scope_ok(pid, ctx.mtype, ctx.id) {
+                    continue;
+                }
+                if let Some(outs) = self.plugins[i].intercept_command(ctx, name, args) {
+                    return outs;
+                }
+            }
             // 找命中的命令：先按声明（名字 + 静态别名），再按插件里配的自定义别名
             let mut hit: Option<(usize, &'static Cmd)> = None;
             if let Some(e) = self.registry.iter().find(|e| e.cmd.matches(name)) {
@@ -633,9 +669,9 @@ impl PluginHost {
         // 先补上导入的声明式插件，注册表要跟着重建
         self.load_decl_plugins();
         self.rebuild_registry();
-        // 默认全部启用（插件 struct 的 bool 默认 false），持久化配置再按需关掉
+        // 先按插件自己的默认值（新插件可以默认关），持久化配置再按需覆盖
         for p in &mut self.plugins {
-            p.set_enabled(true);
+            p.set_enabled(p.default_enabled());
         }
         // 每插件独立数据：data/<id>.json（旧版内联在 plugins.json 的 config 也兼容）
         for p in &mut self.plugins {
@@ -735,9 +771,18 @@ mod tests {
                 "名片点赞",
                 "空间说说",
                 "官方机器人告警",
-                "QQ 应急通道"
+                "QQ 应急通道",
+                "长期记忆",
+                "旅行明信片",
+                "旅游假期"
             ]
         );
+    }
+
+    #[test]
+    fn 旅游命令已经注册() {
+        let host = PluginHost::bare();
+        assert!(host.registry.iter().any(|e| e.cmd.name == "旅游"));
     }
 
     #[test]

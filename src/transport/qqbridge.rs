@@ -234,7 +234,41 @@ fn elements_info(elements: &Value, self_uin: i64) -> (String, Vec<String>, Vec<i
             3 => out.push_str("[文件]"),
             4 => out.push_str("[语音]"),
             5 => out.push_str("[视频]"),
-            6 => out.push_str("[表情]"),
+            // 小黄脸(6) / 表情包(11)：QQ 只给表情编号，给不了图。
+            // faceText 里通常带表情名（[微笑]），表情包把图落到本地后 events.cjs 会挂 sourcePath，
+            // 两者都尽量往上带，模型才分得清"发了个啥表情"。
+            6 | 11 => {
+                let name = el
+                    .get("faceElement")
+                    .and_then(|f| f.get("faceText"))
+                    .or_else(|| {
+                        el.get("marketFaceElement")
+                            .and_then(|f| f.get("faceName"))
+                    })
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                match name {
+                    Some(n) => {
+                        out.push_str(n);
+                        if !n.starts_with('[') {
+                            out.push_str("[表情]");
+                        }
+                    }
+                    None => out.push_str("[表情]"),
+                }
+                let path = el
+                    .get("sourcePath")
+                    .or_else(|| {
+                        el.get("marketFaceElement")
+                            .and_then(|v| v.get("sourcePath"))
+                    })
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty());
+                if let Some(p) = path {
+                    images.push(p.to_string());
+                }
+            }
             7 => {
                 out.push_str("[引用]");
                 // events.cjs 会把被引用那条消息的文本 / 图片翻出来挂在 replyElement.openqq：
@@ -262,7 +296,6 @@ fn elements_info(elements: &Value, self_uin: i64) -> (String, Vec<String>, Vec<i
                 }
             }
             10 => out.push_str("[卡片]"),
-            11 => out.push_str("[表情]"),
             16 => {
                 out.push_str("[转发]");
                 // events.cjs 把合并转发的原生引用挂在 multiForwardMsgElement.openqq：

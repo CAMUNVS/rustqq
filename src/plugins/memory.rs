@@ -1,16 +1,16 @@
 //! 长期记忆：按会话攒"关于对方的事"，下次聊天挑相关的塞进 system。
 //!
-//! 数据在 SQLite（`data/agent.db`），不再整份 JSON 重写；条目上限在写的时候裁。
-//! 检索还是零依赖的字符 2-gram：中文按相邻两字，英文按单词，算覆盖率而不是绝对值，
-//! 短句不至于被长句压死。要换真 embedding 时只动 `recall` 的打分，其余不用碰。
+//! 数据直接存 `data/memory.json`（和插件配置同一个文件，人可以打开看、也可以手改），
+//! 结构：{"sessions": {"group:123": [{"text": "...", "who": "...", "ts": 0, "auto": true}]}}
+//! 每次写入都整份原子替换（util::write_file_async），不会写一半断电留半截。
+//! 检索还是零依赖的字符 2-gram：中文按相邻两字，英文按单词，算覆盖率而不是绝对值。
 
 use super::*;
-use crate::store::{self, MemRow};
 use cpui::Ui;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 
 #[derive(Clone)]
-#[allow(dead_code)] // ts / auto 目前只用于落库和以后排序
 pub struct MemItem {
     /// 原句（截断到 80 字）
     pub text: String,
@@ -22,20 +22,34 @@ pub struct MemItem {
     pub auto: bool,
 }
 
-impl From<MemRow> for MemItem {
-    fn from(r: MemRow) -> Self {
-        Self {
-            text: r.text,
-            who: r.who,
-            ts: r.ts,
-            auto: r.auto,
+impl MemItem {
+    fn to_json(&self) -> Value {
+        json!({"text": self.text, "who": self.who, "ts": self.ts, "auto": self.auto})
+    }
+
+    fn from_json(v: &Value) -> Option<MemItem> {
+        let text = v.get("text").and_then(Value::as_str)?.trim().to_string();
+        if text.is_empty() {
+            return None;
         }
+        Some(MemItem {
+            text,
+            who: v
+                .get("who")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            ts: v.get("ts").and_then(Value::as_i64).unwrap_or(0),
+            auto: v.get("auto").and_then(Value::as_bool).unwrap_or(true),
+        })
     }
 }
 
 pub struct Memory {
     enabled: bool,
     cfg: Cfg,
+    /// 会话键（"group:123" / "private:456"）→ 条目，按时间从旧到新
+    sessions: HashMap<String, Vec<MemItem>>,
 }
 
 impl Default for Memory {
@@ -43,6 +57,7 @@ impl Default for Memory {
         Self {
             enabled: true,
             cfg: Cfg::default(),
+            sessions: HashMap::new(),
         }
     }
 }
@@ -157,18 +172,31 @@ impl Memory {
         key_of(mtype, id)
     }
 
-    fn push(&mut self, mtype: &str, id: i64, who: &str, text: &str, auto: bool) {
+    /// 记一条。返回是否真的有变化（决定要不要落盘）。
+    fn push(&mut self, mtype: &str, id: i64, who: &str, text: &str, auto: bool) -> bool {
         let text: String = text.chars().take(80).collect();
         let t = text.trim();
         if t.chars().count() < 2 {
-            return;
+            return false;
         }
         let key = self.session(mtype, id);
-        if store::mem_add(&key, who, t, auto, now_ts()).is_none() {
-            return;
+        let list = self.sessions.entry(key).or_default();
+        if list.iter().any(|i| i.text == t) {
+            return false;
         }
+        list.push(MemItem {
+            text: t.to_string(),
+            who: who.to_string(),
+            ts: now_ts(),
+            auto,
+        });
+        // 超限丢最旧的
         let keep = self.cfg.i("keep").max(10) as usize;
-        store::mem_trim(&key, keep);
+        if list.len() > keep {
+            let cut = list.len() - keep;
+            list.drain(0..cut);
+        }
+        true
     }
 
     /// 挑相关记忆：按覆盖率排，分数为 0 的再按"最近"补齐。
@@ -177,16 +205,15 @@ impl Memory {
         if n == 0 {
             return vec![];
         }
-        let all = store::mem_all(&self.session(mtype, id));
+        let Some(all) = self.sessions.get(&self.session(mtype, id)) else {
+            return vec![];
+        };
         if all.is_empty() {
             return vec![];
         }
-        let mut scored: Vec<(f32, MemRow)> = all
-            .into_iter()
-            .map(|r| {
-                let s = score(query, &r.text, &r.who);
-                (s, r)
-            })
+        let mut scored: Vec<(f32, &MemItem)> = all
+            .iter()
+            .map(|r| (score(query, &r.text, &r.who), r))
             .collect();
         scored.sort_by(|a, b| {
             b.0.partial_cmp(&a.0)
@@ -197,14 +224,56 @@ impl Memory {
             .iter()
             .filter(|(s, _)| *s > 0.0)
             .take(n)
-            .map(|(_, r)| r.clone().into())
+            .map(|(_, r)| (*r).clone())
             .collect();
         if picked.is_empty() && self.cfg.b("recent") {
-            let mut recent = store::mem_recent(&self.session(mtype, id), n.min(2));
-            recent.reverse();
-            picked = recent.into_iter().map(MemItem::from).collect();
+            picked = all.iter().rev().take(n.min(2)).cloned().collect();
         }
         picked
+    }
+
+    /// 落盘：整份写 data/memory.json。
+    fn persist(&self) {
+        super::save_data("memory", &self.save());
+    }
+
+    fn render_list(&mut self, ui: &mut Ui<'_>, key: &str) {
+        let items = self.sessions.get(key).cloned().unwrap_or_default();
+        if items.is_empty() {
+            ui.text("这个会话还没记过东西。").text_sm().muted();
+            return;
+        }
+        let mut del: Option<usize> = None;
+        // 倒序：最近记的排最上面
+        for (i, it) in items.iter().enumerate().rev().take(30) {
+            ui.row().w_fill().gap(6).children(|ui| {
+                let who = if it.who.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}：", it.who)
+                };
+                ui.text(format!("{who}{}", it.text))
+                    .text_sm()
+                    .truncate();
+                ui.spacer();
+                if ui.button("删").ghost().clicked() {
+                    del = Some(i);
+                }
+            });
+        }
+        if items.len() > 30 {
+            ui.text(format!("（还有 {} 条，发 /记忆 看全部）", items.len() - 30))
+                .text_sm()
+                .muted();
+        }
+        if let Some(i) = del {
+            if let Some(v) = self.sessions.get_mut(key) {
+                if i < v.len() {
+                    v.remove(i);
+                }
+            }
+            self.persist();
+        }
     }
 }
 
@@ -216,7 +285,7 @@ impl Plugin for Memory {
         "长期记忆"
     }
     fn version(&self) -> &'static str {
-        "0.2.0"
+        "0.3.0"
     }
     fn desc(&self) -> &'static str {
         "记住群里聊过的个人信息，聊天时按相关度带上"
@@ -255,19 +324,21 @@ impl Plugin for Memory {
                 } else {
                     ctx.name.clone()
                 };
-                self.push(ctx.mtype, ctx.id, &who, t, false);
+                if self.push(ctx.mtype, ctx.id, &who, t, false) {
+                    self.persist();
+                }
                 vec![Out::text("记下了。")]
             }
             "记忆" | "mem" => {
                 let key = self.session(ctx.mtype, ctx.id);
-                let n = store::mem_count(&key);
-                if n == 0 {
+                let items = self.sessions.get(&key).cloned().unwrap_or_default();
+                if items.is_empty() {
                     return vec![Out::text(
                         "这个会话还没记过东西。发「/记住 xxx」或直接聊自己的事",
                     )];
                 }
-                let mut s = format!("这个会话记了 {n} 条：\n");
-                for r in store::mem_recent(&key, 20) {
+                let mut s = format!("这个会话记了 {} 条：\n", items.len());
+                for r in items.iter().rev().take(20) {
                     let who = if r.who.is_empty() {
                         String::new()
                     } else {
@@ -275,7 +346,7 @@ impl Plugin for Memory {
                     };
                     s.push_str(&format!("· {who}{}\n", r.text));
                 }
-                if n > 20 {
+                if items.len() > 20 {
                     s.push_str("（只显示最近 20 条）");
                 }
                 vec![Out::text(s.trim_end().to_string())]
@@ -287,10 +358,23 @@ impl Plugin for Memory {
                 }
                 let key = self.session(ctx.mtype, ctx.id);
                 let all = k == "全部" || k == "all";
-                let n = store::mem_del(&key, if all { "" } else { k });
+                let Some(list) = self.sessions.get_mut(&key) else {
+                    return vec![Out::text(format!("没有含「{k}」的记忆"))];
+                };
+                let before = list.len();
+                if all {
+                    list.clear();
+                } else {
+                    list.retain(|i| !i.text.contains(k));
+                }
+                let n = before - list.len();
+                if list.is_empty() {
+                    self.sessions.remove(&key);
+                }
                 if n == 0 {
                     vec![Out::text(format!("没有含「{k}」的记忆"))]
                 } else {
+                    self.persist();
                     vec![Out::text(format!("忘掉了 {n} 条"))]
                 }
             }
@@ -315,7 +399,9 @@ impl Plugin for Memory {
         } else {
             ctx.name.clone()
         };
-        self.push(ctx.mtype, ctx.id, &who, t, true);
+        if self.push(ctx.mtype, ctx.id, &who, t, true) {
+            self.persist();
+        }
         vec![]
     }
 
@@ -339,44 +425,88 @@ impl Plugin for Memory {
 
     fn extra_ui(&mut self, ui: &mut Ui<'_>) {
         let g = self.cfg.group();
+        ui.separator();
+        ui.text("记忆内容").font_bold().text_sm();
         if g != 0 {
-            let n = store::mem_count(&format!("group:{g}"));
-            ui.text(format!("本群已记 {n} 条")).text_sm().muted();
+            let key = format!("group:{g}");
+            let n = self.sessions.get(&key).map(|v| v.len()).unwrap_or(0);
+            ui.text(format!("群 {g} 已记 {n} 条（群里的记忆按群共享）"))
+                .text_sm()
+                .muted();
+            self.render_list(ui, &key);
+        } else {
+            let total: usize = self.sessions.values().map(|v| v.len()).sum();
+            let groups = self
+                .sessions
+                .keys()
+                .filter(|k| k.starts_with("group:"))
+                .count();
+            ui.text(format!("共 {total} 条，分布在 {groups} 个群 / 私聊里"))
+                .text_sm()
+                .muted();
+            // 全局视角：把每个会话最近几条列出来，方便整体扫一眼
+            let mut keys: Vec<String> = self
+                .sessions
+                .iter()
+                .filter(|(_, v)| !v.is_empty())
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.sort();
+            for k in keys.into_iter().take(6) {
+                let n = self.sessions.get(&k).map(|v| v.len()).unwrap_or(0);
+                ui.text(format!("{k} · {n} 条")).text_sm().muted();
+            }
+            ui.text("（弹窗右上角「配置作用于」选某个群，就能看到并删那个群的条目）")
+                .text_sm()
+                .muted();
         }
-        ui.text("记忆存在 data/agent.db（SQLite）。检索按 2-gram 覆盖率排序，群里的记忆按群共享，条目带说话人。")
+        let path = super::data_path("memory");
+        ui.text(format!("文件：{}", path.display()))
             .text_sm()
             .muted();
+        ui.row().w_fill().gap(8).children(|ui| {
+            if ui.button("复制文件路径").ghost().clicked() {
+                ui.copy_text(&path.display().to_string());
+            }
+            ui.text("可以直接打开改，改完重启生效").text_sm().muted();
+        });
     }
 
     fn reset(&mut self) {
         let fields = self.fields();
         self.cfg_mut().reset(fields);
-        store::mem_clear_all();
+        self.sessions.clear();
+        self.persist();
     }
 
-    /// 现在数据在库里，JSON 只留配置。
     fn save(&self) -> Value {
         let mut v = json!({});
         self.cfg.merge_into(&mut v);
+        let mut map = serde_json::Map::new();
+        for (k, list) in &self.sessions {
+            if list.is_empty() {
+                continue;
+            }
+            map.insert(
+                k.clone(),
+                Value::Array(list.iter().map(MemItem::to_json).collect()),
+            );
+        }
+        v["sessions"] = Value::Object(map);
         v
     }
 
     fn load(&mut self, v: &Value) {
         self.cfg.absorb(v);
-        // 老版本把条目塞在 JSON 里，这里顺手搬进库（唯一索引保幂等）。
+        self.sessions.clear();
         if let Some(map) = v.get("sessions").and_then(Value::as_object) {
             for (session, arr) in map {
                 let Some(items) = arr.as_array() else {
                     continue;
                 };
-                for it in items {
-                    let Some(text) = it.get("text").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    let who = it.get("who").and_then(Value::as_str).unwrap_or("");
-                    let ts = it.get("ts").and_then(Value::as_i64).unwrap_or(0);
-                    let auto = it.get("auto").and_then(Value::as_bool).unwrap_or(true);
-                    store::mem_add(session, who, text, auto, ts);
+                let list: Vec<MemItem> = items.iter().filter_map(MemItem::from_json).collect();
+                if !list.is_empty() {
+                    self.sessions.insert(session.clone(), list);
                 }
             }
         }
@@ -394,88 +524,65 @@ mod tests {
         m
     }
 
-    /// 每个用例用自己的 session，避免并行测试互相踩。
-    fn clean(mtype: &str, id: i64) {
-        store::mem_del(&key_of(mtype, id), "");
-    }
-
     #[test]
     fn 相关记忆排在前面() {
-        let (t, id) = ("group", 90001);
-        clean(t, id);
         let mut m = fresh();
-        m.push(t, id, "小明", "我喜欢吃草莓", true);
-        m.push(t, id, "小红", "我住在成都", true);
-        let hit = m.recall(t, id, "你喜欢吃什么水果");
+        m.push("group", 90001, "小明", "我喜欢吃草莓", true);
+        m.push("group", 90001, "小红", "我住在成都", true);
+        let hit = m.recall("group", 90001, "你喜欢吃什么水果");
         assert_eq!(hit.len(), 1);
         assert!(hit[0].text.contains("草莓"));
-        clean(t, id);
     }
 
     #[test]
     fn 没有相关就取最近几条() {
-        let (t, id) = ("group", 90002);
-        clean(t, id);
         let mut m = fresh();
-        m.push(t, id, "小明", "我喜欢吃草莓", true);
-        m.push(t, id, "小红", "我住在成都", true);
-        let hit = m.recall(t, id, "今天天气怎么样");
+        m.push("group", 90002, "小明", "我喜欢吃草莓", true);
+        m.push("group", 90002, "小红", "我住在成都", true);
+        let hit = m.recall("group", 90002, "今天天气怎么样");
         assert!(!hit.is_empty());
         assert!(hit.iter().any(|i| i.text.contains("成都")));
-        clean(t, id);
     }
 
     #[test]
     fn 同一句不重复记且超限丢最旧() {
-        let (t, id) = ("group", 90003);
-        clean(t, id);
         let mut m = fresh();
-        m.push(t, id, "a", "我喜欢猫", true);
-        m.push(t, id, "a", "我喜欢猫", true);
-        assert_eq!(store::mem_count(&key_of(t, id)), 1);
+        assert!(m.push("group", 90003, "a", "我喜欢猫", true));
+        assert!(!m.push("group", 90003, "a", "我喜欢猫", true));
+        assert_eq!(m.sessions.get("group:90003").unwrap().len(), 1);
         m.cfg_mut().set("keep", json!(10));
         for i in 0..15 {
-            m.push(t, id, "a", &format!("第{i}句话我记住了"), true);
+            m.push("group", 90003, "a", &format!("第{i}句话我记住了"), true);
         }
-        assert_eq!(store::mem_count(&key_of(t, id)), 10);
-        clean(t, id);
+        assert_eq!(m.sessions.get("group:90003").unwrap().len(), 10);
     }
 
     #[test]
     fn 提示词带上说话人() {
-        let (t, id) = ("group", 90004);
-        clean(t, id);
         let mut m = fresh();
-        m.push(t, id, "小明", "我养了一只叫年糕的猫", true);
-        let hint = m.memory_hint(t, id, "年糕最近怎么样").unwrap();
+        m.push("group", 90004, "小明", "我养了一只叫年糕的猫", true);
+        let hint = m.memory_hint("group", 90004, "年糕最近怎么样").unwrap();
         assert!(hint.contains("小明：我养了一只叫年糕的猫"));
         assert!(hint.contains("你记得的事"));
-        clean(t, id);
     }
 
     #[test]
     fn 会话之间互不串() {
-        let (t, a, b) = ("group", 90005, 90006);
-        clean(t, a);
-        clean(t, b);
         let mut m = fresh();
-        m.push(t, a, "a", "我喜欢猫", true);
-        assert!(m.memory_hint(t, b, "猫").is_none());
-        clean(t, a);
+        m.push("group", 90005, "a", "我喜欢猫", true);
+        assert!(m.memory_hint("group", 90006, "猫").is_none());
     }
 
     #[test]
     fn 存盘读回() {
-        let (t, id) = ("private", 90007);
-        clean(t, id);
         let mut m = fresh();
-        m.push(t, id, "阿鱼", "我生日是三月七号", false);
-        // 新实例直接查库，数据不依赖内存副本
-        let _q = fresh();
-        let items = store::mem_all(&key_of(t, id));
+        m.push("private", 90007, "阿鱼", "我生日是三月七号", false);
+        let doc = m.save();
+        let mut back = fresh();
+        back.load(&doc);
+        let items = back.sessions.get("private:90007").cloned().unwrap();
         assert_eq!(items.len(), 1);
         assert!(!items[0].auto);
         assert_eq!(items[0].who, "阿鱼");
-        clean(t, id);
     }
 }

@@ -1839,6 +1839,7 @@ impl OpenQq {
                         }
                     });
                 }
+                Out::Batch(outs) => self.dispatch_outs(mtype, id, outs, from),
             }
         }
     }
@@ -1897,11 +1898,22 @@ impl OpenQq {
             return;
         };
         self.llm_state = format!("请求中：{} …", self.llm_model);
+        // 诊断：这条请求到底带没带图、图在不在盘上（-1 表示文件不存在）
+        let img_note = if images.is_empty() {
+            "纯文字".to_string()
+        } else {
+            let ok: Vec<u64> = images
+                .iter()
+                .filter_map(|p| std::fs::metadata(p).ok())
+                .map(|m| m.len() / 1024)
+                .collect();
+            format!("图 {}/{} 张（{}KB）", ok.len(), images.len(), ok.iter().sum::<u64>())
+        };
         self.push_event(Event {
             time: "--:--:--".into(),
             kind: "llm.request".into(),
             detail: format!(
-                "{} · {} · {label}",
+                "{} · {} · {label} · {img_note}",
                 self.llm_model,
                 clip(self.llm_base.trim(), 60)
             ),

@@ -65,7 +65,9 @@ function validate(request, params) {
     case 'qzone_publish': {
       const content = text(params.content, 'content', 4000);
       if (!content.trim()) throw fail('说说内容不能为空');
-      return { kind: 'qzone_publish', content };
+      const images = params.images === undefined ? [] : params.images;
+      if (!Array.isArray(images) || images.length > 9) throw fail('images 必须是 0 到 9 张图片路径');
+      return { kind: 'qzone_publish', content, images: images.map((p, i) => text(p, `images[${i}]`, 260)) };
     }
     case 'qzone_delete': {
       const tid = text(params.tid, 'tid', 64, '');
@@ -159,25 +161,113 @@ async function domainCookies(session, domain) {
 }
 
 // QQ 空间的 g_tk：由 p_skey（没有就用 skey）按 djb2 变体滚出来，取低 31 位。
+function cookiePick(cookie, name) {
+  const match = new RegExp(`(?:^|;\\s*)${name}=([^;]+)`).exec(cookie);
+  return match ? decodeURIComponent(match[1]) : '';
+}
+
 function gtkOf(cookie) {
-  const pick = name => {
-    const match = new RegExp(`(?:^|;\\s*)${name}=([^;]+)`).exec(cookie);
-    return match ? decodeURIComponent(match[1]) : '';
-  };
-  const skey = pick('p_skey') || pick('skey');
+  const skey = cookiePick(cookie, 'p_skey') || cookiePick(cookie, 'skey');
   if (!skey) return 0;
   let hash = 5381;
   for (let i = 0; i < skey.length; i++) hash += (hash << 5) + skey.charCodeAt(i);
   return hash & 0x7fffffff;
 }
 
-// 发表说说（老 cgi：emotion_cgi_publish_v6）。返回 QQ 空间原始响应文本。
-function qzonePublish(uin, cookie, content) {
+// 只允许读 RustQQ 安装目录里的图片，避免这个动作变成任意文件读取。
+function readQzoneImage(file) {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const root = path.resolve(__dirname, '..');
+  const full = path.resolve(file);
+  if (!full.toLowerCase().startsWith(root.toLowerCase() + path.sep)) throw fail('空间图片只能读取 RustQQ 目录内的文件', 1404);
+  const ext = path.extname(full).toLowerCase();
+  if (!['.png', '.jpg', '.jpeg', '.webp'].includes(ext)) throw fail('空间图片只支持 PNG/JPG/WEBP', 1404);
+  let stat;
+  try { stat = fs.statSync(full); } catch { throw fail('空间图片不存在', 1404); }
+  if (!stat.isFile() || stat.size <= 0) throw fail('空间图片为空或不是文件', 1404);
+  if (stat.size > 10 * 1024 * 1024) throw fail('空间图片超过 10MB', 1404);
+  return { filename: path.basename(full), data: fs.readFileSync(full).toString('base64') };
+}
+
+// 上传一张图到 QQ 空间图床；返回 richval / pic_bo，发布说说时要用。
+function qzoneUploadImage(uin, cookie, image) {
+  const skey = cookiePick(cookie, 'skey') || cookiePick(cookie, 'p_skey');
+  const pskey = cookiePick(cookie, 'p_skey') || cookiePick(cookie, 'skey');
+  const uploadUrl = `https://up.qzone.qq.com/cgi-bin/upload/cgi_upload_image?g_tk=${gtkOf(cookie)}`;
   const body = new URLSearchParams({
+    filename: image.filename, uin, skey, zzpaneluin: uin, p_uin: uin, p_skey: pskey,
+    qzonetoken: '', uploadtype: '1', albumtype: '7', exttype: '0', refer: 'shuoshuo',
+    output_type: 'json', charset: 'utf-8', output_charset: 'utf-8', upload_hd: '1',
+    hd_width: '2048', hd_height: '10000', hd_quality: '96',
+    backUrls: 'http://upbak.photo.qzone.qq.com/cgi-bin/upload/cgi_upload_image,http://119.147.64.75/cgi-bin/upload/cgi_upload_image',
+    url: uploadUrl, base64: '1', picfile: image.data,
+    qzreferrer: `https://user.qzone.qq.com/${uin}`,
+  }).toString();
+  return new Promise((resolve, reject) => {
+    const req = require('node:https').request(uploadUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'Content-Length': Buffer.byteLength(body),
+        Cookie: cookie,
+        Referer: `https://user.qzone.qq.com/${uin}`,
+        Origin: 'https://user.qzone.qq.com',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36',
+      },
+      timeout: 30000,
+    }, res => {
+      const chunks = [];
+      res.on('data', chunk => chunks.push(chunk));
+      res.on('end', () => resolve({ status: res.statusCode, text: Buffer.concat(chunks).toString('utf8') }));
+    });
+    req.on('timeout', () => req.destroy(new Error('QQ 空间上传图片超时')));
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+
+function picBoOf(url) {
+  const match = /[?&]bo=([^&#]+)/.exec(String(url || ''));
+  return match ? decodeURIComponent(match[1].split('!!')[0]) : '';
+}
+
+// 把上传响应转成发布参数；和空间网页端用的 richval 格式保持一致。
+function qzonePhotoFromUpload(raw) {
+  const body = String(raw).trim().replace(/^_Callback\(/, '').replace(/\);?$/, '');
+  let parsed;
+  try { parsed = JSON.parse(body); } catch { throw qzoneFail('上传图片', '返回无法解析：' + body.slice(0, 120)); }
+  const code = Number(parsed.ret ?? parsed.code ?? parsed.subcode ?? 0);
+  if (code !== 0) throw qzoneFail('上传图片', parsed.message ?? parsed.msg ?? `code=${code}`);
+  let data = parsed.data && typeof parsed.data === 'object' ? parsed.data : parsed;
+  if (data.data && typeof data.data === 'object' && !data.albumid && !data.albumId) data = data.data;
+  const albumid = String(data.albumid ?? data.albumId ?? '');
+  const lloc = String(data.lloc ?? data.LLoc ?? '');
+  const sloc = String(data.sloc ?? data.SLoc ?? '');
+  if (!albumid || !lloc || !sloc) throw qzoneFail('上传图片', '返回缺少 albumid/lloc/sloc');
+  const type = String(data.type ?? '1');
+  const height = String(data.height ?? data.h ?? 0);
+  const width = String(data.width ?? data.w ?? 0);
+  const url = String(data.url ?? data.origin_url ?? data.originUrl ?? data.pre ?? '');
+  const picBo = String(data.pic_bo ?? data.picBo ?? picBoOf(url));
+  return { richval: `,${albumid},${lloc},${sloc},${type},${height},${width},,${height},${width}`, pic_bo: picBo };
+}
+
+// 发表说说（老 cgi：emotion_cgi_publish_v6）。返回 QQ 空间原始响应文本。
+function qzonePublish(uin, cookie, content, photos = []) {
+  const fields = {
     syn_tweet_verson: '1', paramstr: '1', who: '1', con: content, feedversion: '1', ver: '1',
     ugc_right: '1', to_sign: '0', hostuin: uin, code_version: '1', format: 'json',
     qzreferrer: `https://user.qzone.qq.com/${uin}`,
-  }).toString();
+  };
+  if (photos.length) {
+    Object.assign(fields, {
+      richval: photos.map(photo => photo.richval).join('\t'),
+      pic_bo: photos.map(photo => photo.pic_bo).filter(Boolean).join(','),
+      richtype: '1', subrichtype: '1', pic_template: '',
+    });
+  }
+  const body = new URLSearchParams(fields).toString();
   const url = `https://user.qzone.qq.com/proxy/domain/taotao.qzone.qq.com/cgi-bin/emotion_cgi_publish_v6?g_tk=${gtkOf(cookie)}`;
   return new Promise((resolve, reject) => {
     const req = require('node:https').request(url, {
@@ -374,11 +464,17 @@ async function run(action, ctx) {
     }
     case 'qzone_publish': {
       const { uin, cookie } = await qzoneAuth();
-      const res = await qzonePublish(uin, cookie, action.content);
+      const photos = [];
+      for (const file of action.images) {
+        const uploaded = await qzoneUploadImage(uin, cookie, readQzoneImage(file));
+        ensure();
+        photos.push(qzonePhotoFromUpload(uploaded.text));
+      }
+      const res = await qzonePublish(uin, cookie, action.content, photos);
       ensure();
       const parsed = qzoneResult(res.text);
       if (!parsed.ok) throw qzoneFail('发布', parsed.message);
-      return parsed;
+      return { ...parsed, images: photos.length };
     }
     case 'qzone_delete': {
       const { uin, cookie } = await qzoneAuth();
