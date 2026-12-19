@@ -25,6 +25,7 @@ impl Notifier {
 /// 后台线程汇报给 UI 的事件。
 #[derive(Debug)]
 pub enum UiEvent {
+    WsConnected(bool),
     Status(String),
     Message {
         time: String,
@@ -119,6 +120,28 @@ pub fn start(
     (rx, cmd_tx)
 }
 
+const MAX_PENDING: usize = 128;
+type Receipt = (
+    Option<(&'static str, i64, String)>,
+    Option<tokio::sync::oneshot::Sender<Value>>,
+);
+
+fn fail_action((reply, data): Receipt, reason: &str) -> UiEvent {
+    if let Some(data) = data {
+        let _ = data.send(json!({"status":"failed","retcode":-1,"message":reason}));
+    }
+    match reply {
+        Some((mtype, id, label)) => UiEvent::ActionReply {
+            mtype,
+            id,
+            label,
+            ok: false,
+            message: reason.into(),
+        },
+        None => UiEvent::Status(reason.into()),
+    }
+}
+
 async fn run(url: String, token: String, tx: Notifier, mut cmd_rx: UnboundedReceiver<WsCmd>) {
     // 断线期间缓存的待发消息：重连等待里收到的发送指令不能丢，连上后补发
     let mut queued: Vec<(&'static str, i64, String)> = Vec::new();
@@ -131,8 +154,7 @@ async fn run(url: String, token: String, tx: Notifier, mut cmd_rx: UnboundedRece
         }
         tx.send(UiEvent::Status(format!("正在连接 {full} …")));
         match tokio_tungstenite::connect_async(full.as_str()).await {
-            Ok((ws, _)) => {
-                tx.send(UiEvent::Status("WebSocket 已连接".into()));
+            Ok((ws, _)) => 'connected: {
                 let (mut sink, mut stream) = ws.split();
                 // 连接后立刻拉取群列表 / 好友列表，用于显示群名、昵称
                 for action in ["get_group_list", "get_friend_list"] {
@@ -154,8 +176,10 @@ async fn run(url: String, token: String, tx: Notifier, mut cmd_rx: UnboundedRece
                 }
                 if failed {
                     tx.send(UiEvent::Status("补发积压消息失败，3 秒后重连".into()));
-                    continue;
+                    break 'connected;
                 }
+                tx.send(UiEvent::WsConnected(true));
+                tx.send(UiEvent::Status("WebSocket 已连接".into()));
                 // 带回执的动作：echo → 要回消息的会话。重连即失效，所以放在连接生命周期内
                 let mut pending: std::collections::HashMap<
                     String,
@@ -164,9 +188,23 @@ async fn run(url: String, token: String, tx: Notifier, mut cmd_rx: UnboundedRece
                         Option<tokio::sync::oneshot::Sender<Value>>,
                     ),
                 > = std::collections::HashMap::new();
+                let mut deadlines =
+                    std::collections::HashMap::<String, tokio::time::Instant>::new();
+                let mut timer = tokio::time::interval(std::time::Duration::from_secs(1));
                 let mut echo_seq: u64 = 0;
                 loop {
                     tokio::select! {
+                        _ = timer.tick(), if !deadlines.is_empty() => {
+                            let now = tokio::time::Instant::now();
+                            deadlines.retain(|echo, until| {
+                                if *until <= now {
+                                    if let Some(r) = pending.remove(echo) {
+                                        tx.send(fail_action(r, "动作回执超时"));
+                                    }
+                                    false
+                                } else { pending.contains_key(echo) }
+                            });
+                        }
                         incoming = stream.next() => {
                             match incoming {
                                 Some(Ok(Message::Text(t))) => {
@@ -177,6 +215,10 @@ async fn run(url: String, token: String, tx: Notifier, mut cmd_rx: UnboundedRece
                                         continue;
                                     }
                                     forward(&tx, &raw);
+                                }
+                                Some(Ok(Message::Close(_))) => {
+                                    tx.send(UiEvent::Status("连接已关闭，3 秒后重连".into()));
+                                    break;
                                 }
                                 Some(Ok(_)) => {}
                                 Some(Err(e)) => {
@@ -212,9 +254,11 @@ async fn run(url: String, token: String, tx: Notifier, mut cmd_rx: UnboundedRece
                                     let payload = if reply.is_some() || data.is_some() {
                                         echo_seq += 1;
                                         let echo = format!("openqq-{echo_seq}");
-                                        if pending.len() > 128 {
-                                            pending.clear();
+                                        if pending.len() >= MAX_PENDING {
+                                            tx.send(fail_action((reply, data), "动作等待队列已满"));
+                                            continue;
                                         }
+                                        deadlines.insert(echo.clone(), tokio::time::Instant::now() + std::time::Duration::from_secs(30));
                                         pending.insert(echo.clone(), (reply, data));
                                         let mut req = request;
                                         if let Some(map) = req.as_object_mut() {
@@ -224,15 +268,23 @@ async fn run(url: String, token: String, tx: Notifier, mut cmd_rx: UnboundedRece
                                     } else {
                                         request.to_string()
                                     };
-                                    let _ = sink.send(Message::Text(payload.into())).await;
+                                    if sink.send(Message::Text(payload.into())).await.is_err() {
+                                        tx.send(UiEvent::Status("动作发送失败，3 秒后重连".into()));
+                                        break;
+                                    }
                                 }
                                 Some(WsCmd::Disconnect) | None => {
+                                    tx.send(UiEvent::WsConnected(false));
                                     tx.send(UiEvent::Status("已断开连接".into()));
                                     break 'outer;
                                 }
                             }
                         }
                     }
+                }
+                tx.send(UiEvent::WsConnected(false));
+                for receipt in pending.into_values() {
+                    tx.send(fail_action(receipt, "连接中断，未收到动作回执"));
                 }
             }
             Err(e) => {
@@ -249,8 +301,8 @@ async fn run(url: String, token: String, tx: Notifier, mut cmd_rx: UnboundedRece
                         Some(WsCmd::Send { mtype, id, text }) => {
                             queued.push((mtype, id, text));
                         }
-                        Some(WsCmd::Action { .. }) => {
-                            // 断线期间的管理动作直接丢弃：撤回等动作过期无意义
+                        Some(WsCmd::Action { reply, data, .. }) => {
+                            tx.send(fail_action((reply, data), "连接不可用，动作未发送"));
                         }
                         Some(WsCmd::Disconnect) | None => {
                             tx.send(UiEvent::Status("已断开连接".into()));
@@ -567,6 +619,82 @@ fn frame_for(mtype: &str, id: i64, text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn full_queue_keeps_earlier_receipts_and_signals_disconnect() {
+        tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            let (tx, events) = channel();
+            let (cmd, rx) = unbounded_channel();
+            let client = tokio::spawn(run(
+                url,
+                String::new(),
+                Notifier {
+                    tx,
+                    waker: Waker::new(|| {}),
+                },
+                rx,
+            ));
+            let mut socket = tokio_tungstenite::accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            let mut replies = Vec::new();
+            for _ in 0..=MAX_PENDING {
+                let (data, reply) = tokio::sync::oneshot::channel();
+                cmd.send(WsCmd::Action {
+                    request: json!({"action":"probe"}),
+                    reply: None,
+                    data: Some(data),
+                })
+                .unwrap();
+                replies.push(reply);
+            }
+            assert_eq!(replies.pop().unwrap().await.unwrap()["status"], "failed");
+            for _ in 0..2 {
+                socket.next().await.unwrap().unwrap();
+            }
+            for reply in replies {
+                let msg = socket.next().await.unwrap().unwrap();
+                let req: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+                let response = json!({"status":"ok","echo":req["echo"]});
+                socket
+                    .send(Message::Text(response.to_string().into()))
+                    .await
+                    .unwrap();
+                assert_eq!(reply.await.unwrap()["status"], "ok");
+            }
+            socket.close(None).await.unwrap();
+            loop {
+                if events
+                    .try_iter()
+                    .any(|ev| matches!(ev, UiEvent::WsConnected(false)))
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            cmd.send(WsCmd::Disconnect).unwrap();
+            client.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn rejected_action_notifies_both_callers() {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let ev = fail_action((Some(("group", 7, "test".into())), Some(tx)), "busy");
+        assert!(matches!(
+            ev,
+            UiEvent::ActionReply {
+                ok: false,
+                id: 7,
+                ..
+            }
+        ));
+        assert_eq!(rx.blocking_recv().unwrap()["status"], "failed");
+    }
 
     fn pending_with(
         data: Option<tokio::sync::oneshot::Sender<Value>>,

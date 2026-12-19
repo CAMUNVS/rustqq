@@ -107,6 +107,20 @@ impl OpenQq {
                         });
                     });
 
+                    ui.row().w_fill().gap(8).children(|ui| {
+                        ui.text("切换动效").text_sm().muted();
+                        for (reduced, name) in [(false, "灵动"), (true, "减少动态效果")] {
+                            let mut button = ui.button(name);
+                            if look_now.reduce_motion == reduced {
+                                button = button.primary();
+                            }
+                            if button.clicked() {
+                                self.look.reduce_motion = reduced;
+                                changed = true;
+                            }
+                        }
+                    });
+
                     // 底色系
                     ui.text("底色系").text_sm().muted();
                     ui.row().w_fill().gap(6).children(|ui| {

@@ -193,9 +193,11 @@ impl OpenQq {
                 if ui.button("连接").primary().clicked() {
                     let (rx, tx) = ws::start(self.ws_url.clone(), self.ws_token.clone(), ui.waker());
                     self.rx = Some(rx);
+                    self.ws_connected = false;
                     self.tx.attach_ws(tx);
                 }
                 if ui.button("断开").clicked() {
+                    self.ws_connected = false;
                     self.tx.shutdown_ws();
                     self.rx = None;
                     self.status = "未连接".into();

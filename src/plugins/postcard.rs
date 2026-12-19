@@ -65,12 +65,88 @@ pub(super) struct Place {
     pub(super) hint: String,
 }
 
+/// 只记生成成功，不把开始执行当作成功。群消息的送达由传输层负责。
+#[derive(Clone, Default)]
+pub(super) struct Daily(std::sync::Arc<std::sync::Mutex<DailyState>>);
+
+#[derive(Default)]
+struct DailyState {
+    day: i64,
+    done: bool,
+    running: bool,
+    attempts: u8,
+    retry_at: Option<std::time::Instant>,
+}
+
+impl Daily {
+    pub(super) fn blocked(&self, day: i64) -> bool {
+        self.0
+            .lock()
+            .map(|s| {
+                s.running
+                    || (s.day == day
+                        && (s.done
+                            || s.attempts >= 3
+                            || s.retry_at.is_some_and(|t| t > std::time::Instant::now())))
+            })
+            .unwrap_or(true)
+    }
+
+    pub(super) fn schedule(&self, day: i64, path: std::path::PathBuf, task: Out) -> Option<Out> {
+        let Out::Task { label, job } = task else {
+            return None;
+        };
+        let mut state = self.0.lock().ok()?;
+        if state.running {
+            return None;
+        }
+        if day != state.day {
+            let saved = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|s| s.trim().parse::<i64>().ok());
+            *state = DailyState {
+                day,
+                done: saved == Some(day),
+                ..Default::default()
+            };
+        }
+        if state.done
+            || state.attempts >= 3
+            || state
+                .retry_at
+                .is_some_and(|t| t > std::time::Instant::now())
+        {
+            return None;
+        }
+        state.running = true;
+        state.attempts += 1;
+        let shared = self.clone();
+        Some(Out::Task {
+            label,
+            job: Box::new(move || {
+                let result = job();
+                if result.is_ok() {
+                    if let Err(e) = crate::util::write_file_sync(path, day.to_string()) {
+                        eprintln!("保存明信片日期失败: {e}");
+                    }
+                }
+                if let Ok(mut state) = shared.0.lock() {
+                    state.running = false;
+                    state.done = result.is_ok();
+                    state.retry_at =
+                        Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+                }
+                result
+            }),
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct Postcard {
     enabled: bool,
     cfg: Cfg,
-    /// 北京时间哪一天已经自动寄过；0 表示还没寄过。
-    last_sent_day: i64,
+    daily: Daily,
 }
 
 impl Default for Postcard {
@@ -79,7 +155,7 @@ impl Default for Postcard {
             // 默认不启用：在插件页手动打开，或改 plugins.json
             enabled: false,
             cfg: Cfg::default(),
-            last_sent_day: 0,
+            daily: Daily::default(),
         }
     }
 }
@@ -1057,16 +1133,18 @@ impl Plugin for Postcard {
             return vec![];
         };
         let (day, minute) = beijing_day_minute();
-        if minute != target || self.last_sent_day == day {
+        if minute < target || self.daily.blocked(day) {
             return vec![];
         }
 
         let list: Vec<Place> =
             serde_json::from_str(self.cfg.s("places")).unwrap_or_else(|_| default_places());
         let place = pick_place(&list);
-        // 先记日期再返回：主循环约每 5 秒调一次，同一分钟只发一次。
-        self.last_sent_day = day;
-        vec![(group, self.build_task(&place))]
+        let path = crate::util::app_dir().join("data/postcard-last-day.txt");
+        self.daily
+            .schedule(day, path, self.build_task(&place))
+            .map(|out| vec![(group, out)])
+            .unwrap_or_default()
     }
 
     fn extra_ui(&mut self, ui: &mut Ui<'_>) {
@@ -1119,6 +1197,48 @@ mod tests {
         let list: Vec<Place> = serde_json::from_str(DEFAULT_PLACES).unwrap();
         assert!(list.len() >= 8);
         assert!(list.iter().any(|p| p.name == "圣托里尼"));
+    }
+
+    #[test]
+    fn daily_retries_and_survives_restart() {
+        let path = std::env::temp_dir().join(format!(
+            "rustqq-day-{}-{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let daily = Daily::default();
+        let task = |success| Out::Task {
+            label: String::new(),
+            job: Box::new(move || {
+                if success {
+                    Ok(Out::text("ok"))
+                } else {
+                    Err("failed".into())
+                }
+            }),
+        };
+        let Some(Out::Task { job, .. }) = daily.schedule(10, path.clone(), task(false)) else {
+            panic!()
+        };
+        assert!(daily.schedule(10, path.clone(), task(true)).is_none());
+        assert!(job().is_err());
+        assert!(!path.exists());
+        assert!(daily.schedule(10, path.clone(), task(true)).is_none());
+        daily.0.lock().unwrap().retry_at = None;
+        let Some(Out::Task { job, .. }) = daily.schedule(10, path.clone(), task(true)) else {
+            panic!()
+        };
+        assert!(job().is_ok());
+        assert!(
+            Daily::default()
+                .schedule(10, path.clone(), task(true))
+                .is_none()
+        );
+        assert!(daily.schedule(11, path.clone(), task(true)).is_some());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

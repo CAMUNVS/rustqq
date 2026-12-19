@@ -51,11 +51,14 @@ impl OpenQq {
         ui.tabs(&mut self.wb.tab, &tabs).line();
         // 工作台标签切换：内容轻轻上浮 + 淡入，标签条本身保持不动。
         if self.wb.tab_last != Some(self.wb.tab) {
-            self.wb.tab_last = Some(self.wb.tab);
-            self.wb.tab_anim.replay();
+            if self.wb.tab_last.replace(self.wb.tab).is_some() {
+                self.wb.tab_anim.replay();
+            } else {
+                self.wb.tab_anim.snap(1.0);
+            }
         }
         self.wb.tab_anim.to(1.0);
-        let (tab_e, tab_more) = self.wb.tab_anim.step();
+        let (tab_e, tab_more) = self.wb.tab_anim.step(self.look.reduce_motion);
         if tab_more {
             ui.request_repaint();
         }
@@ -71,7 +74,7 @@ impl OpenQq {
             });
         }
         ui.text(" ").text_size(14);
-        let tab_off = (1.0 - ease_out(tab_e)) * 10.0;
+        let tab_off = (1.0 - tab_e) * 5.0;
         // 整个工作台内容区铺一块不透明底：壁纸模式下监控表、进程名、图表刻度
         // 直接压在壁纸的大字上，读起来是糊的。壁纸只留在标签条以上的空白和侧栏。
         let theme_now = ui.theme();
@@ -88,7 +91,7 @@ impl OpenQq {
             ui.column()
                 .fill()
                 .offset(0.0, tab_off)
-                .opacity(0.65 + 0.35 * ease_out(tab_e))
+                .opacity(0.84 + 0.16 * tab_e)
                 .children(|ui| match self.wb.tab {
                     Tab::Info => self.wb_info(ui),
                     Tab::Monitor => self.wb_monitor(ui),
@@ -118,11 +121,14 @@ impl OpenQq {
         let mut pick = None;
         // 右侧详情切换：和左侧组件卡片的选中状态一起做淡入 / 上浮。
         if self.wb.info_last != Some(current) {
-            self.wb.info_last = Some(current);
-            self.wb.info_anim.replay();
+            if self.wb.info_last.replace(current).is_some() {
+                self.wb.info_anim.replay();
+            } else {
+                self.wb.info_anim.snap(1.0);
+            }
         }
         self.wb.info_anim.to(1.0);
-        let (info_e, info_more) = self.wb.info_anim.step();
+        let (info_e, info_more) = self.wb.info_anim.step(self.look.reduce_motion);
         if info_more {
             ui.request_repaint();
         }
@@ -152,11 +158,11 @@ impl OpenQq {
                     .items_start()
                     .children(|ui| {
                         info_sidebar(ui, &s, theme, current, &mut pick);
-                        let detail_off = (1.0 - ease_out(info_e)) * 8.0;
+                        let detail_off = (1.0 - info_e) * 4.0;
                         ui.column()
                             .w_fill()
                             .offset(0.0, detail_off)
-                            .opacity(0.65 + 0.35 * ease_out(info_e))
+                            .opacity(0.84 + 0.16 * info_e)
                             .children(|ui| {
                                 info_detail(ui, &s, theme, current);
                             });

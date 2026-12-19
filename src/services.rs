@@ -821,6 +821,7 @@ fn chrono_like_now() -> String {
 pub fn split_args(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
+    let mut started = false;
     let mut quote: Option<char> = None;
     let mut it = s.chars().peekable();
     while let Some(ch) = it.next() {
@@ -842,17 +843,19 @@ pub fn split_args(s: &str) -> Vec<String> {
             }
             continue;
         }
+        started |= !ch.is_whitespace();
         match ch {
             '"' | '\'' => quote = Some(ch),
             c if c.is_whitespace() => {
-                if !cur.is_empty() {
+                if started {
                     out.push(std::mem::take(&mut cur));
+                    started = false;
                 }
             }
             c => cur.push(c),
         }
     }
-    if !cur.is_empty() {
+    if started {
         out.push(cur);
     }
     out
@@ -861,6 +864,14 @@ pub fn split_args(s: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_arguments_survive() {
+        assert_eq!(
+            split_args(r#"--name "" --other value ''"#),
+            ["--name", "", "--other", "value", ""]
+        );
+    }
 
     #[test]
     fn args_keep_quotes() {

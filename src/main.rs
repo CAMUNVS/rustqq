@@ -320,17 +320,24 @@ pub(crate) fn save_settings(app: &OpenQq) -> Result<(), String> {
 /// 关闭窗口时同步落盘窗口位置。只补 `window_x/y`，不改其它设置，
 /// 避免和外观那边的后台写盘互相覆盖。
 pub(crate) fn save_window_pos(app: &OpenQq) {
+    if !util::flush_writes() {
+        return;
+    }
     let Some((x, y)) = app.window_pos else {
         return;
     };
-    let path = settings_path();
-    let mut v = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-        .unwrap_or_else(|| serde_json::json!({}));
-    if !v.is_object() {
-        v = serde_json::json!({});
-    }
+    update_position(settings_path(), x, y);
+}
+
+fn update_position(path: std::path::PathBuf, x: f32, y: f32) {
+    let mut v = match std::fs::read_to_string(&path) {
+        Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(v) if v.is_object() => v,
+            _ => return,
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(_) => return,
+    };
     v["window_x"] = serde_json::json!(x);
     v["window_y"] = serde_json::json!(y);
     if let Ok(text) = serde_json::to_string_pretty(&v) {
@@ -358,8 +365,7 @@ pub(crate) fn ease_out(t: f32) -> f32 {
 }
 
 /// 出现动效时长（秒）：新元素在这段时间内滑入 / 淡入到位。
-/// 按时间算而不是按帧数，帧率高低都保持同样的级数；0.26s 在 60fps 下约 16 级。
-pub(crate) const APPEAR_SEC: f32 = 0.26;
+pub(crate) const APPEAR_SEC: f32 = 0.18;
 
 /// 出现动效进度（0→1）。
 pub(crate) fn appear_t(since: std::time::Instant, dur: f32) -> f32 {
@@ -528,8 +534,8 @@ pub(crate) struct Anim {
     t0: Option<std::time::Instant>,
 }
 
-/// 过渡时长（秒）。0.32s 在 60fps 下约 19 级，展开 / 切换都能看出连续运动。
-pub(crate) const ANIM_DUR: f32 = 0.32;
+/// 局部切换只做一次缓动。侧栏用独立的时间轴。
+pub(crate) const ANIM_DUR: f32 = 0.18;
 
 impl Default for Anim {
     fn default() -> Self {
@@ -560,15 +566,32 @@ impl Anim {
         self.t0 = None;
     }
 
-    /// 推进一帧，返回 (当前值, 是否还需要下一帧)。
-    pub(crate) fn step(&mut self) -> (f32, bool) {
+    fn snap(&mut self, value: f32) {
+        self.v = value;
+        self.from = value;
+        self.target = value;
+        self.t0 = None;
+    }
+
+    fn step(&mut self, reduced: bool) -> (f32, bool) {
+        if reduced {
+            self.snap(self.target);
+        }
+        self.sample(std::time::Instant::now(), ANIM_DUR)
+    }
+
+    fn nav_duration(&self) -> f32 {
+        (0.138 + (self.target - self.from).abs() * 0.00034).min(0.230)
+    }
+
+    fn sample(&mut self, now: std::time::Instant, duration: f32) -> (f32, bool) {
         if self.t0.is_none() && (self.target - self.v).abs() <= 0.0005 {
             return (self.v, false);
         }
-        let now = std::time::Instant::now();
         let t0 = *self.t0.get_or_insert(now);
-        let t = ((now - t0).as_secs_f32() / ANIM_DUR).clamp(0.0, 1.0);
-        let e = 1.0 - (1.0 - t).powi(3); // easeOutCubic
+        let t = ((now - t0).as_secs_f32() / duration).clamp(0.0, 1.0);
+        // 起步保留即时反馈，随后加速，末段平滑收停。
+        let e = 1.0 - (1.0 - t).powi(3) * (1.0 + 2.0 * t);
         self.v = self.from + (self.target - self.from) * e;
         if t >= 1.0 {
             self.v = self.target;
@@ -697,8 +720,9 @@ pub(crate) struct OpenQq {
     fps: FpsProbe,
     /// 上一次渲染的页面，用于检测切页
     last_page: Option<Page>,
-    /// 切页发生的帧号
-    page_born: Option<std::time::Instant>,
+    /// 导航标记的位置按实际布局计算，字号变化时也能对齐。
+    nav_y: Anim,
+    page_reveal: Anim,
     /// 自测轮播的上次切页时刻（RUSTQQ_DEMO_CYCLE）
     demo_at: Option<std::time::Instant>,
     /// 自测轮播的唤醒线程是否已起（只起一次）
@@ -763,6 +787,7 @@ pub(crate) struct OpenQq {
     /// QQ 会话真的就绪了（收到 native 的 session_ready 才置位，断线清零）：
     /// 插件心跳在没就绪时先不跑，免得"今天已自动签到"被没连上的空窗白白用掉。
     qq_ready: bool,
+    ws_connected: bool,
     /// 插件页选中的插件（设置弹窗当前页）
     plugin_sel: Option<usize>,
     /// 每群停用表单（逗号分隔群号）
@@ -830,8 +855,6 @@ pub(crate) struct OpenQq {
     plugin_anim: Anim,
     /// 上一次渲染的插件页码，用于检测翻页
     plugin_last: Option<usize>,
-    /// 翻页动画里正在滑出的旧页
-    plugin_prev: Option<usize>,
     /// 翻页方向：+1 往后翻，-1 往前翻
     plugin_dir: f32,
     host: PluginHost,
@@ -1237,6 +1260,16 @@ impl OpenQq {
         }
         for ev in batch {
             match ev {
+                UiEvent::WsConnected(connected) => {
+                    self.ws_connected = connected;
+                    if !connected && !self.tx.bridge_up() {
+                        self.qq_ready = false;
+                        if let Some(ob) = onebot::state() {
+                            ob.set_online(false);
+                        }
+                        astrbot::state().set_online(false);
+                    }
+                }
                 UiEvent::Status(s) => {
                     // 断开后别让插件心跳继续跑（签到这类动作会立刻失败）
                     if s.contains("断开") {
@@ -1617,7 +1650,7 @@ impl OpenQq {
         // 插件定时心跳：订阅推送之类（约 5 秒一次，具体间隔由插件自己控制）
         // 没挂接 QQ、也没有 OneBot 通道时先不跑：插件会把"今天已经自动签到"记下来，
         // 在没连上的空窗里跑一次，等于白白用掉当天的机会。
-        let link_up = self.qq_ready || self.tx.ws_up();
+        let link_up = self.link_ready();
         let tick_due = link_up
             && self
                 .last_tick
@@ -1736,6 +1769,14 @@ impl OpenQq {
             history,
             images.to_vec(),
         );
+    }
+
+    fn link_ready(&self) -> bool {
+        if self.tx.bridge_up() {
+            self.qq_ready
+        } else {
+            self.tx.ws_up() && self.ws_connected
+        }
     }
 
     /// 把插件输出分发出去：消息直接发，动作走通道，
@@ -2211,6 +2252,7 @@ impl App for OpenQq {
             self.pending_connect = false;
             let (rx, tx) = ws::start(self.ws_url.clone(), self.ws_token.clone(), ui.waker());
             self.rx = Some(rx);
+            self.ws_connected = false;
             self.tx.attach_ws(tx);
         }
         if self.pending_attach {
@@ -2249,24 +2291,55 @@ impl App for OpenQq {
                 .bg(side_bg)
                 .children(|ui| {
                     ui.sidebar_label("RustQQ");
-                    ui.sidebar_item(&mut self.page, Page::Messages, "消息")
-                        .icon(IconName::MessageSquare);
-                    ui.sidebar_item(&mut self.page, Page::Events, "日志")
-                        .icon(IconName::Terminal);
-                    ui.sidebar_item(&mut self.page, Page::Plugins, "插件")
-                        .icon(IconName::Braces);
-                    ui.sidebar_item(&mut self.page, Page::Persona, "人格")
-                        .icon(IconName::User);
-                    ui.sidebar_item(&mut self.page, Page::Look, "外观")
-                        .icon(IconName::Palette);
-                    ui.sidebar_item(&mut self.page, Page::Connections, "连接")
-                        .icon(IconName::Link);
-                    ui.sidebar_item(&mut self.page, Page::Workbench, "工作台")
-                        .icon(IconName::Zap);
-                    ui.sidebar_item(&mut self.page, Page::Settings, "设置")
-                        .icon(IconName::Settings);
-                    ui.sidebar_item(&mut self.page, Page::About, "关于")
-                        .icon(IconName::Info);
+                    let mut selected = None;
+                    for (page, name, icon) in [
+                        (Page::Messages, "消息", IconName::MessageSquare),
+                        (Page::Events, "日志", IconName::Terminal),
+                        (Page::Plugins, "插件", IconName::Braces),
+                        (Page::Persona, "人格", IconName::User),
+                        (Page::Look, "外观", IconName::Palette),
+                        (Page::Connections, "连接", IconName::Link),
+                        (Page::Workbench, "工作台", IconName::Zap),
+                        (Page::Settings, "设置", IconName::Settings),
+                        (Page::About, "关于", IconName::Info),
+                    ] {
+                        let rect = ui
+                            .sidebar_item(&mut self.page, page, name)
+                            .icon(icon)
+                            .response()
+                            .rect();
+                        if self.page == page {
+                            selected = Some(rect);
+                        }
+                    }
+                    // 点击靠前的条目时，旧选项在循环后面；只跟随当前选项。
+                    if let Some(r) = selected.filter(|r| r.h > 0.0) {
+                        let target = r.y + r.h * 0.5;
+                        if self.look.reduce_motion || self.nav_y.target == 0.0 {
+                            self.nav_y.snap(target);
+                        }
+                        self.nav_y.to(target);
+                        let duration = self.nav_y.nav_duration();
+                        let (y, moving) = self.nav_y.sample(std::time::Instant::now(), duration);
+                        if moving {
+                            ui.request_repaint();
+                        }
+                        // 短暂拉长再收拢，跨度再大也不遮住文字。
+                        let span = self.nav_y.target - self.nav_y.from;
+                        let t = if span.abs() > 0.01 {
+                            ((y - self.nav_y.from) / span).clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        };
+                        let h = 16.0 + 4.0 * t * (1.0 - t) * (span.abs() * 0.2).min(12.0);
+                        let accent = ui.theme().accent;
+                        ui.overlay(Place::At(r.x - 5.0, y - h * 0.5))
+                            .w(3)
+                            .h(h)
+                            .rounded_full()
+                            .bg(accent)
+                            .children(|_| {});
+                    }
                     ui.spacer();
                     ui.sidebar_label(format!("状态：{}", self.status));
                 });
@@ -2295,7 +2368,7 @@ impl App for OpenQq {
                             (if on { "直连中" } else { "未连接" }, on)
                         }
                         services::Mode::Native => {
-                            let on = self.qq_ready || self.tx.ws_up();
+                            let on = self.link_ready();
                             (if on { "已连接" } else { "未连接" }, on)
                         }
                     };
@@ -2306,26 +2379,23 @@ impl App for OpenQq {
                     }
                 });
                 ui.separator();
-                // 页面切换过渡：只沿 y 轴滑一小段 + 淡入，走一条直线。
-                // 原来横竖两轴各配一条曲线（横 12px + 上浮回弹 18px），合成出来是条斜线，
-                // 起手先横向偏出去、纵向再出溜一下，看着像脱离主轨道；横向那点位移还会
-                // 让页面白纸和侧栏之间闪出一条壁纸缝。页面的"轨道"就是这条竖轴，别横着晃。
+                // 正文保持原位，连续切页时不反复闪白。
                 if self.last_page != Some(self.page) {
+                    if self.last_page.is_some() && self.page_reveal.t0.is_none() {
+                        self.page_reveal.replay();
+                    } else if self.last_page.is_none() {
+                        self.page_reveal.snap(1.0);
+                    }
                     self.last_page = Some(self.page);
-                    self.page_born = Some(std::time::Instant::now());
                 }
-                let pt = self.page_born.map_or(1.0, |t| appear_t(t, APPEAR_SEC));
-                if pt < 1.0 {
+                let (reveal, more) = self.page_reveal.step(self.look.reduce_motion);
+                if more {
                     ui.request_repaint();
                 }
-                let pe = ease_out(pt);
-                let pdy = (1.0 - pe) * 14.0;
-                let popacity = 0.55 + 0.45 * pe;
                 let page = self.page;
                 ui.column()
                     .fill()
-                    .offset(0.0, pdy)
-                    .opacity(popacity)
+                    .opacity(0.94 + 0.06 * reveal)
                     .children(|ui| match page {
                         Page::Messages => self.messages_page(ui),
                         Page::Events => self.events_page(ui),
@@ -2363,13 +2433,12 @@ impl App for OpenQq {
                             });
                         });
                         if let Some(p) = pick {
-                            // 切换会话：整列消息重新入场（一起从下方滑入），
-                            // 而不是内容"啪"地换掉
+                            // 保留消息真实入场时间，切换会话只淡入一次。
                             if self.sel_target != Some(p) {
-                                let now = std::time::Instant::now();
-                                for m in &mut self.messages {
-                                    m.born = now;
+                                if !self.look.reduce_motion && self.page_reveal.t0.is_none() {
+                                    self.page_reveal.replay();
                                 }
+                                ui.request_repaint();
                                 self.msg_scroll.jump_to_bottom();
                             }
                             self.sel_target = Some(p);
@@ -2698,6 +2767,72 @@ fn main() -> Result<(), cpui::Error> {
 #[cfg(test)]
 mod wake_tests {
     use super::*;
+
+    #[test]
+    fn navigation_distance_and_progress_are_bounded() {
+        let mut a = Anim::default();
+        a.to(36.0);
+        let short = a.nav_duration();
+        a.to(320.0);
+        let long = a.nav_duration();
+        assert!(short < long && long <= 0.230);
+        let now = std::time::Instant::now();
+        let mut last = 0.0;
+        for ms in 0..=240 {
+            let (v, _) = a.sample(now + std::time::Duration::from_millis(ms), long);
+            assert!(v >= last && v <= 320.0);
+            if ms == 17 { assert!(v < 40.0); }
+            last = v;
+        }
+        assert_eq!(last, 320.0);
+    }
+
+    #[test]
+    fn motion_retargets_without_a_jump_and_reduced_motion_settles() {
+        let mut anim = Anim::default();
+        anim.snap(30.);
+        let now = std::time::Instant::now();
+        anim.to(180.);
+        assert_eq!(anim.sample(now, 0.2), (30., true));
+        let mid = now + std::time::Duration::from_millis(80);
+        let (y, moving) = anim.sample(mid, 0.2);
+        assert!(moving && y > 30. && y < 180.);
+        anim.to(60.);
+        assert_eq!(anim.sample(mid, 0.2), (y, true));
+        assert_eq!(anim.step(true), (60., false));
+        assert_eq!(anim.step(false), (60., false));
+    }
+
+    #[test]
+    fn ws_slot_is_not_a_connection() {
+        let mut app = OpenQq::mock();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        app.tx.attach_ws(tx);
+        assert!(!app.link_ready());
+        app.ws_connected = true;
+        assert!(app.link_ready());
+        app.tx.shutdown_ws();
+        assert!(!app.link_ready());
+    }
+
+    #[test]
+    fn settings_flush_preserves_latest_and_invalid_files() {
+        let path = std::env::temp_dir().join(format!("rustqq-pos-{}.json", std::process::id()));
+        for n in 0..10 {
+            util::write_file_async(path.clone(), format!(r#"{{"n":{n}}}"#));
+        }
+        assert!(util::flush_writes());
+        update_position(path.clone(), 1., 2.);
+        let read = || std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&read()).unwrap()["n"],
+            9
+        );
+        std::fs::write(&path, "{").unwrap();
+        update_position(path.clone(), 1., 2.);
+        assert_eq!(read(), "{");
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn 首次启动默认不拉起qq() {

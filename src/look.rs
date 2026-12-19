@@ -45,6 +45,7 @@ pub(crate) const PRESETS: [(&str, &str); 10] = [
 pub(crate) struct Look {
     /// 深色主题
     pub dark: bool,
+    pub reduce_motion: bool,
     /// 主题色，`#rrggbb`
     pub accent: String,
     /// 底色系下标，见 [`BASE_NAMES`]
@@ -69,6 +70,7 @@ impl Default for Look {
     fn default() -> Self {
         Look {
             dark: false,
+            reduce_motion: false,
             accent: DEFAULT_ACCENT.into(),
             base: 3,
             radius: 6.0,
@@ -102,6 +104,9 @@ impl Look {
             .with_accent(parse_color(&self.accent))
             .with_font_size(self.font.clamp(12.0, 18.0))
             .with_radius(self.radius.clamp(0.0, 16.0));
+        if self.reduce_motion {
+            t.motion = 0.0;
+        }
         // 有壁纸时把面色调透一点，图才能从卡片里透出来，像毛玻璃。
         // 毛玻璃材质走另一条路：面保持不透明，由 cpui 从「糊过的壁纸」里取色（`Theme::frost`），
         // 既有纹路又压得住字。两条路不能叠 —— 半透明的面再盖玻璃，只会又糊又灰。

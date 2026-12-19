@@ -185,8 +185,13 @@ impl OpenQq {
             // 先画「回到底部」，滚动条要让开它的位置；和消息页共用同一套规格。
             let mut btn = None;
             if !info.at_bottom {
-                let (rect, clicked) =
-                    float_jump_button(ui, &info, "回到底部 ↓", &mut self.ev_jump_since);
+                let (rect, clicked) = float_jump_button(
+                    ui,
+                    &info,
+                    "回到底部 ↓",
+                    &mut self.ev_jump_since,
+                    self.look.reduce_motion,
+                );
                 btn = rect;
                 if clicked {
                     jump_bottom = true;

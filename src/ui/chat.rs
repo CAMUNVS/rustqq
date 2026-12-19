@@ -123,11 +123,16 @@ pub(crate) fn float_jump_button(
     info: &ScrollInfo,
     label: &str,
     since: &mut Option<std::time::Instant>,
+    reduced: bool,
 ) -> (Option<cpui::Rect>, bool) {
-    let t = appear_t(
-        *since.get_or_insert_with(std::time::Instant::now),
-        APPEAR_SEC,
-    );
+    let t = if reduced {
+        1.0
+    } else {
+        appear_t(
+            *since.get_or_insert_with(std::time::Instant::now),
+            APPEAR_SEC,
+        )
+    };
     if t < 1.0 {
         ui.request_repaint();
     }
@@ -162,7 +167,13 @@ impl OpenQq {
             } else {
                 "回到最新 ↑"
             };
-            let (rect, hit) = float_jump_button(ui, info, label, &mut self.jump_since);
+            let (rect, hit) = float_jump_button(
+                ui,
+                info,
+                label,
+                &mut self.jump_since,
+                self.look.reduce_motion,
+            );
             btn = rect;
             clicked = hit;
         } else {
@@ -245,12 +256,15 @@ impl OpenQq {
                 let startup_tip = m.from == "系统" && m.text.starts_with("RustQQ 消息区已就绪");
                 visible && !(has_real && startup_tip)
             }) {
-                // 新消息滑入：从下方 14px 上浮到位，时长固定 0.26s（约 16 级）
-                let t = appear_t(m.born, APPEAR_SEC);
+                let t = if self.look.reduce_motion {
+                    1.0
+                } else {
+                    appear_t(m.born, APPEAR_SEC)
+                };
                 if t < 1.0 {
                     animating = true;
                 }
-                let dy = (1.0 - ease_out(t)) * 14.0;
+                let dy = (1.0 - ease_out(t)) * 6.0;
                 let bg = if m.mine { mine_bg } else { theme.surface };
                 let border = if m.mine {
                     theme.border.mix(theme.accent, 0.35)
@@ -264,7 +278,7 @@ impl OpenQq {
                         .bg(bg)
                         .border(1, border)
                         .offset(0.0, dy)
-                        .opacity(0.55 + 0.45 * ease_out(t)),
+                        .opacity(0.78 + 0.22 * ease_out(t)),
                 );
                 if m.mine {
                     card = card.w(420);

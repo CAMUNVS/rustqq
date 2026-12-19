@@ -390,29 +390,40 @@ pub fn detect_qq_root() -> Option<PathBuf> {
 
 /// 后台串行写盘：先写 `xxx.tmp` 再 rename 原子替换。
 /// 两个目的：快速连续保存的线程互踩不会写出半截 JSON；写到一半崩溃不丢旧配置。
-pub fn write_file_async(path: PathBuf, content: String) {
-    static WRITER: OnceLock<Sender<(PathBuf, String)>> = OnceLock::new();
-    let tx = WRITER.get_or_init(|| {
-        let (tx, rx) = channel::<(PathBuf, String)>();
+fn writer() -> &'static Sender<WriteJob> {
+    static WRITER: OnceLock<Sender<WriteJob>> = OnceLock::new();
+    WRITER.get_or_init(|| {
+        let (tx, rx) = channel();
         std::thread::spawn(move || {
-            while let Ok((path, content)) = rx.recv() {
-                if let Some(parent) = path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let tmp = path.with_extension("tmp");
-                match std::fs::write(&tmp, &content) {
-                    Ok(()) => {
-                        if std::fs::rename(&tmp, &path).is_err() {
-                            eprintln!("写入 {} 失败（rename）", path.display());
+            while let Ok(job) = rx.recv() {
+                match job {
+                    WriteJob::File(path, content) => {
+                        if let Err(e) = write_file_sync(path.clone(), content) {
+                            eprintln!("写入 {} 失败: {e}", path.display());
                         }
                     }
-                    Err(e) => eprintln!("写入 {} 失败: {e}", path.display()),
+                    WriteJob::Flush(done) => {
+                        let _ = done.send(());
+                    }
                 }
             }
         });
         tx
-    });
-    let _ = tx.send((path, content));
+    })
+}
+
+enum WriteJob {
+    File(PathBuf, String),
+    Flush(Sender<()>),
+}
+
+pub fn write_file_async(path: PathBuf, content: String) {
+    let _ = writer().send(WriteJob::File(path, content));
+}
+
+pub fn flush_writes() -> bool {
+    let (tx, rx) = channel();
+    writer().send(WriteJob::Flush(tx)).is_ok() && rx.recv().is_ok()
 }
 
 /// 同步原子写盘。只在退出这种“写完马上要走”的场景用，别在 UI 帧里调。

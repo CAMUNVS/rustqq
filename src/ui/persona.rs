@@ -192,7 +192,7 @@ impl OpenQq {
                     // 添加预设：展开 / 收起过渡（高度按进度卷出，内容轻微跟进）
                     self.preset_anim
                         .to(if self.show_add_preset { 1.0 } else { 0.0 });
-                    let (e, more) = self.preset_anim.step();
+                    let (e, more) = self.preset_anim.step(self.look.reduce_motion);
                     if more {
                         ui.request_repaint();
                     }
@@ -205,7 +205,7 @@ impl OpenQq {
                             ui.column()
                                 .w_fill()
                                 .gap(8)
-                                .offset(0.0, -(1.0 - e) * 16.0)
+                                .offset(0.0, -(1.0 - e) * 6.0)
                                 .children(|ui| {
                                     ui.text("名称").text_sm().muted();
                                     ui.text_input(&mut self.new_preset_name)
@@ -227,8 +227,10 @@ impl OpenQq {
                     }
                 });
                 // 人格提示词编辑（切换预设时卡片轻微入场，形成切换过渡）
-                self.prompt_anim.to(1.0);
-                let (pe, more_prompt) = self.prompt_anim.step();
+                if self.prompt_anim.target == 0.0 {
+                    self.prompt_anim.snap(1.0);
+                }
+                let (pe, more_prompt) = self.prompt_anim.step(self.look.reduce_motion);
                 if more_prompt {
                     ui.request_repaint();
                 }
@@ -236,7 +238,7 @@ impl OpenQq {
                     .w_fill()
                     .p(14)
                     .gap(8)
-                    .offset(0.0, (1.0 - pe) * 10.0)
+                    .offset(0.0, (1.0 - pe) * 5.0)
                     .children(|ui| {
                         ui.row().w_fill().gap(10).children(|ui| {
                             ui.icon(IconName::Edit);

@@ -115,6 +115,7 @@ pub struct Vacation {
     cfg: Cfg,
     state: VacationState,
     state_loaded: bool,
+    daily: super::postcard::Daily,
     /// 假期自动回复的冷却：(会话类型, 会话号) → 上次回复时间
     cooldowns: HashMap<(String, i64), std::time::Instant>,
     dirty: bool,
@@ -127,6 +128,7 @@ impl Default for Vacation {
             cfg: Cfg::default(),
             state: VacationState::default(),
             state_loaded: false,
+            daily: Default::default(),
             cooldowns: HashMap::new(),
             dirty: false,
         }
@@ -165,7 +167,7 @@ fn load_state_file() -> Option<VacationState> {
 
 fn save_state_file(state: &VacationState) {
     if let Ok(text) = serde_json::to_string_pretty(state) {
-        let _ = std::fs::write(state_path(), text);
+        let _ = crate::util::write_file_sync(state_path(), text);
     }
 }
 
@@ -434,6 +436,15 @@ impl Vacation {
         "旅行结束，回来了。".into()
     }
 
+    fn expire(&mut self) -> bool {
+        if self.state.active && self.day_index() > self.state.days {
+            self.state.active = false;
+            self.save();
+            return true;
+        }
+        false
+    }
+
     fn change_days(&mut self, days: i64) -> String {
         let days = days.clamp(1, 60);
         if !self.state.active {
@@ -444,6 +455,22 @@ impl Vacation {
             self.state.active = false;
             self.save();
             return format!("假期缩到 {days} 天，今天就结束了。回来了。");
+        }
+        let mut left = days;
+        self.state.stops.retain_mut(|stop| {
+            if left == 0 {
+                return false;
+            }
+            stop.stay = stop.stay.clamp(1, left);
+            left -= stop.stay;
+            true
+        });
+        if left > 0 {
+            let stay = cfg_num(&self.cfg, "stay", DEFAULT_STAY).clamp(1, 7);
+            let places = Postcard::configured().places();
+            self.state
+                .stops
+                .extend(build_plan(places, left, stay, now_day() as u64));
         }
         self.state.days = days;
         self.save();
@@ -497,6 +524,7 @@ impl Plugin for Vacation {
         _view: &HostView,
     ) -> Vec<Out> {
         self.refresh_state();
+        self.expire();
         let a = args.trim();
         if a.is_empty() {
             return if self.state.active {
@@ -523,6 +551,7 @@ impl Plugin for Vacation {
         _args: &str,
     ) -> Option<Vec<Out>> {
         self.refresh_state();
+        self.expire();
         if !self.state.active || VACATION_CMDS[0].matches(name) {
             return None;
         }
@@ -553,13 +582,12 @@ impl Plugin for Vacation {
             return vec![];
         }
         let group = cfg_num(&self.cfg, "group", DEFAULT_GROUP);
+        let expired = self.expire();
         if group <= 0 {
             return vec![];
         }
         let day = self.day_index();
-        if day > self.state.days {
-            self.state.active = false;
-            self.save();
+        if expired {
             return vec![(
                 group,
                 Out::text(format!("{} 天旅行结束，回家了。", self.state.days)),
@@ -572,7 +600,7 @@ impl Plugin for Vacation {
             return vec![];
         };
         let (today, minute) = beijing_day_minute();
-        if minute < target || self.state.last_post_day == today {
+        if minute < target || self.state.last_post_day == today || self.daily.blocked(today) {
             return vec![];
         }
         let Some((stop, stop_start)) = self
@@ -581,8 +609,6 @@ impl Plugin for Vacation {
         else {
             return vec![];
         };
-        self.state.last_post_day = today;
-        self.save();
 
         let p = Postcard::configured();
         let who = cfg_text(p.cfg(), "who", "小满");
@@ -596,46 +622,48 @@ impl Plugin for Vacation {
         let label = "旅行明信片".to_string();
         let qzone_on = self.cfg.b("qzone");
 
-        vec![(
-            group,
-            Out::Task {
-                label,
-                job: Box::new(move || -> Result<Out, String> {
-                    let card = p.render(&place)?;
-                    let diary = write_diary(
-                        &base, &key, &model, &who, &place, day, total, stay_day, &date,
-                    );
-                    append_diary(day, &date, &place.name, &diary);
-                    let images = card.images.clone();
-                    let credit = card.credit.trim().to_string();
-                    let mut segs = vec![Segment::Text(diary.clone())];
-                    segs.extend(images.iter().cloned().map(Segment::Image));
-                    if !credit.is_empty() {
-                        segs.push(Segment::Text(format!("图源：{credit}")));
-                    }
-                    let group_out = Out::Msg(segs);
-                    if qzone_on {
-                        let qzone_content = if credit.is_empty() {
-                            diary.clone()
-                        } else {
-                            format!("{diary}\n\n图源：{credit}")
-                        };
-                        Ok(Out::Batch(vec![
-                            group_out,
-                            Out::Action {
-                                request: json!({
-                                    "action": "qzone_publish",
-                                    "params": {"content": qzone_content, "images": images}
-                                }),
-                                reply: Some(("group", group, "空间明信片".into())),
-                            },
-                        ]))
+        let task = Out::Task {
+            label,
+            job: Box::new(move || -> Result<Out, String> {
+                let card = p.render(&place)?;
+                let diary = write_diary(
+                    &base, &key, &model, &who, &place, day, total, stay_day, &date,
+                );
+                append_diary(day, &date, &place.name, &diary);
+                let images = card.images.clone();
+                let credit = card.credit.trim().to_string();
+                let mut segs = vec![Segment::Text(diary.clone())];
+                segs.extend(images.iter().cloned().map(Segment::Image));
+                if !credit.is_empty() {
+                    segs.push(Segment::Text(format!("图源：{credit}")));
+                }
+                let group_out = Out::Msg(segs);
+                if qzone_on {
+                    let qzone_content = if credit.is_empty() {
+                        diary.clone()
                     } else {
-                        Ok(group_out)
-                    }
-                }),
-            },
-        )]
+                        format!("{diary}\n\n图源：{credit}")
+                    };
+                    Ok(Out::Batch(vec![
+                        group_out,
+                        Out::Action {
+                            request: json!({
+                                "action": "qzone_publish",
+                                "params": {"content": qzone_content, "images": images}
+                            }),
+                            reply: Some(("group", group, "空间明信片".into())),
+                        },
+                    ]))
+                } else {
+                    Ok(group_out)
+                }
+            }),
+        };
+        let path = crate::util::app_dir().join("data/vacation-last-day.txt");
+        self.daily
+            .schedule(today, path, task)
+            .map(|out| vec![(group, out)])
+            .unwrap_or_default()
     }
 
     fn extra_ui(&mut self, ui: &mut Ui<'_>) {
@@ -761,7 +789,7 @@ mod tests {
         let old_home = std::env::var_os("RUSTQQ_HOME");
         unsafe { std::env::set_var("RUSTQQ_HOME", &home) };
         std::fs::create_dir_all(home.join("data")).unwrap();
-        let places = "京都|日本|torii\n奈良|日本|deer\n大阪|日本|street\n北海道|日本|snow\n冲绳|日本|beach";
+        let places = r#"[{"name":"京都","region":"日本"},{"name":"奈良","region":"日本"}]"#;
         std::fs::write(
             home.join("data").join("postcard.json"),
             serde_json::json!({ "places": places }).to_string(),
@@ -813,11 +841,26 @@ mod tests {
         assert_eq!(v.state.days, 14);
         assert_eq!(v.state.stops.iter().map(|s| s.stay).sum::<i64>(), 14);
 
+        assert!(
+            v.state
+                .stops
+                .iter()
+                .all(|s| matches!(s.name.as_str(), "京都" | "奈良"))
+        );
         let status = texts(&v.on_command(&ctx, "旅游", "状态", &view));
         assert!(status.contains("第 1/14 天"), "status={status}");
 
         let changed = texts(&v.on_command(&ctx, "旅游", "7", &view));
         assert!(changed.contains("7 天"), "changed={changed}");
+        assert_eq!(v.state.stops.iter().map(|s| s.stay).sum::<i64>(), 7);
+        v.change_days(14);
+        v.state.start_day = now_day() - 13;
+        assert!(v.current_stop().is_some());
+        v.state.start_day -= 1;
+        v.cfg.set("group", json!("0"));
+        assert!(v.on_tick().is_empty());
+        assert!(!v.state.active);
+        v.start_trip(7);
         assert_eq!(v.state.days, 7);
 
         let end = texts(&v.on_command(&ctx, "旅游", "结束", &view));
