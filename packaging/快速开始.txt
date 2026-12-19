@@ -65,7 +65,7 @@ B. 安装版：运行 RustQQ-Setup-x.x.x.exe。
 七、许可与来源
 --------------
 本项目是 feijx3/OpenQQ 的非官方 Rust 重写，整仓按 AGPL-3.0-or-later 发布。
-0.2.8.3 仍随包附带上游预编译注入运行时（native/ 下的 openqq-launch.exe、
+0.2.8.4 仍随包附带上游预编译注入运行时（native/ 下的 openqq-launch.exe、
 openqq-bootstrap.dll 与已修改的 session.cjs），用于热附着过渡；third_party/
 源码目录不进安装包。外置模式另外随包附带 NapCat 4.18.41 与 SnowLuma 2.4.2
 的未修改发行包（runtime/），版权与许可见包内 LICENSE / EULA 及 RUNTIME-NOTICE.md。

@@ -1,10 +1,10 @@
 ﻿#Requires -Version 5.1
 <#
   一键出包：release 编译 → 便携 zip + 安装包 exe + 校验和
-  用法：powershell -File packaging\build-release.ps1 [-Version 0.2.8.3] [-SkipBuild]
+  用法：powershell -File packaging\build-release.ps1 [-Version 0.2.8.4] [-SkipBuild]
 #>
 param(
-    [string]$Version = "0.2.8.3",
+    [string]$Version = "0.2.8.4",
     [switch]$SkipBuild
 )
 
